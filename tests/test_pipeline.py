@@ -11,8 +11,8 @@ from sklearn.svm import SVC
 from bci_core.config_models import load_config
 from bci_core.acquisition import set_source
 from bci_core.protocol import build_schedule
-from bci_core.decoder_calibration import fit_final_model, cross_validate
-from bci_core.data import epoch_trials_sliding, find_marker_signal_pairs, attempts_by_class
+from bci_core.decoder_calibration import fit_final_model, cross_validate, run_calibration
+from bci_core.data import epoch_trials_sliding, find_marker_signal_pairs, attempts_by_class, timestamp_integrity
 from bci_core.check_data import inspect_quality, run_check_data
 from bci_core.online_inference import window_to_feature
 from bci_core.intention_control import IntentionStateMachine, approach
@@ -27,7 +27,31 @@ class PipelineTests(unittest.TestCase):
         self.cfg = load_config(str(ROOT / 'config.yaml'))
         set_source(self.cfg, 'simulator')
 
+    def test_pca_cluster_labels_are_portuguese_and_black(self):
+        from matplotlib.axes import Axes
+        from bci_core.representation_feedback import prepare_training_representation
+
+        rng = np.random.default_rng(8)
+        points = rng.normal(size=(24, 2))
+        labels = np.repeat([0, 1], 12)
+        calls = []
+        original = Axes.text
+
+        def capture(ax, x, y, text, *args, **kwargs):
+            if text in {'Perna esquerda', 'Repouso'}:
+                calls.append((text, kwargs.get('color'), kwargs.get('fontsize')))
+            return original(ax, x, y, text, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(Axes, 'text', capture):
+            prepare_training_representation(
+                points, labels, self.cfg, folder, class_labels={0: 'Perna esquerda', 1: 'Repouso'}
+            )
+            self.assertTrue((Path(folder) / 'pca_check.png').is_file())
+        self.assertEqual({text for text, _, _ in calls}, {'Perna esquerda', 'Repouso'})
+        self.assertTrue(all(color == 'black' and size >= 14 for _, color, size in calls))
+
     def test_protocol_balanced_repeatable_and_timing(self):
+        self.cfg._raw_config['protocol']['trials_per_class'] = 15
         schedule = build_schedule(self.cfg)
         labels = [event.label for event in schedule]
         for label in ['LEFT_MI_STIM', 'RIGHT_MI_STIM', 'REST_STIM']:
@@ -85,6 +109,37 @@ class PipelineTests(unittest.TestCase):
         tiny = cross_validate(X[:2], np.array([0, 1]), np.array([0, 1]), 1., 5)
         self.assertIsNone(tiny['acc_mean'])
         self.assertEqual(tiny['splits'], 0)
+
+    def test_identical_channels_and_one_flat_still_train_in_full_space(self):
+        X = np.repeat(np.random.default_rng(9).normal(size=(12, 1, 250)), 4, axis=1)
+        X[:, 3] = 0.
+        y = np.repeat([0, 1], 6)
+        reference, pca, classifier, visual = fit_final_model(X, y)
+        self.assertEqual(classifier.n_features_in_, 10)
+        self.assertTrue(np.isfinite(visual).all())
+        self.assertEqual(cross_validate(X, y, np.arange(12), 1., 2)['status'], 'ok')
+
+    def test_timestamp_diagnostic_and_training_report_exact_failures(self):
+        times = np.array([0., .002, .002, .001, np.nan, np.inf])
+        original = times.copy()
+        result = timestamp_integrity(times)
+        self.assertEqual(result['nonfinite_samples'], 2)
+        self.assertEqual(result['duplicate_pairs'], 1)
+        self.assertEqual(result['backward_pairs'], 1)
+        self.assertAlmostEqual(result['largest_backward_s'], .001)
+        self.assertEqual(result['first_bad_csv_row'], 4)
+        np.testing.assert_array_equal(times, original)
+        self.assertIsNone(timestamp_integrity([1., 1.002, 1.05])['error'])
+        with tempfile.TemporaryDirectory() as folder:
+            markers = Path(folder) / 'markers.csv'
+            signal = Path(folder) / 'signal.csv'
+            markers.write_text('lsl_time_s,label\n0,BASELINE\n')
+            text = 'lsl_time_s,ch1,ch2\n0,1,2\n.002,2,3\n.002,3,4\n.001,4,5\nnan,5,6\ninf,6,7\n'
+            signal.write_text(text)
+            with self.assertRaises(ValueError) as error:
+                run_calibration(self.cfg, str(markers), str(signal))
+            self.assertEqual(str(error.exception), result['error'])
+            self.assertEqual(signal.read_text(), text)
 
     def test_windows_do_not_bridge_gaps_or_exceed_attempt(self):
         fs = 100
@@ -159,18 +214,36 @@ class PipelineTests(unittest.TestCase):
         operator.closing = False
         operator.prepare_block.return_value = True
         operator.review_block.return_value = 'next'
-        operator.run_job.side_effect = lambda title, function, *args: function(*args)
+        operator.run_job.side_effect = lambda title, function, *args, **kwargs: function(*args)
         cfg = self.cfg
         cfg.protocol.start_phase = 'auto'
         fake = {'complete': True, 'markers_file': 'm', 'signal_file': 's'}
         with patch('main.choose_model', return_value='/chosen/model'), patch('main.run_block', return_value=fake) as run, patch('main.analyze_block', return_value=({}, {'cv': {'acc_mean': .8}})) as analyze:
             run_experiment(cfg, operator)
-        self.assertEqual(run.call_count, 4)
-        self.assertEqual(analyze.call_count, 4)
+        self.assertEqual(run.call_count, 5)
+        self.assertEqual(analyze.call_count, 5)
         operator.confirm.assert_not_called()
         operator.notify.assert_not_called()
-        self.assertEqual([call.args[1] for call in run.call_args_list], ['train', 'train', 'online', 'online'])
-        self.assertEqual([call.args[2] for call in run.call_args_list], [None, None, '/chosen/model', '/chosen/model'])
+        self.assertEqual([call.args[1] for call in run.call_args_list], ['resting', 'train', 'train', 'online', 'online'])
+        self.assertEqual([call.args[2] for call in run.call_args_list], [None, None, None, '/chosen/model', '/chosen/model'])
+
+    def test_stopping_before_the_last_block_still_opens_the_session_summary(self):
+        from main import run_experiment
+        from unittest.mock import Mock
+
+        operator = Mock()
+        operator.closing = False
+        operator.prepare_block.return_value = True
+        operator.review_block.return_value = 'stop'
+        operator.run_job.side_effect = lambda title, function, *args, **kwargs: function(*args)
+        block = {'complete': True, 'markers_file': 'm', 'signal_file': 's'}
+        with patch('main.run_block', return_value=block) as collect, patch(
+            'main.analyze_block', return_value=({}, {})
+        ):
+            run_experiment(self.cfg, operator)
+        self.assertEqual(collect.call_count, 1)
+        operator.finish.assert_called_once()
+        self.assertIn('antes do fim', operator.finish.call_args.args[0])
 
     def test_acquisition_failure_is_incomplete_and_preserves_diagnostics(self):
         from main import run_block

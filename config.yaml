@@ -24,15 +24,20 @@
 # #############################################################################
 
 experiment:
+  group         : "TEST"  # TEST | CTRL | LM | LION; cadastro por sessão na pasta de dados
   subject_id    : "TEST"
   session_id    : 1
   exp_name      : "TEST"
   session_type  : "IM_treino"   # o main altera conforme a fase
-  log_root      : "~/BCI_Dados"   # pasta externa; também pode ser escolhida na interface
+  log_root      : "~/Área de trabalho/BCI_Dados"   # /home/seidi/Área de trabalho/BCI_Dados nesta estação
 
 runtime:
   source           : eego        # null usa simulate_signal; simulator | hiamp | eego | lsl
   simulate_signal  : true        # true = simulação; false = g.HIamp
+
+resting_state:
+  enabled: true                 # antes da execução motora; comando pelo experimentador
+  duration_s: 10.0               # por condição; 30 ou 45 s também disponíveis na interface
 
 protocol:
   stage          : "single_target"  # single_target | two_legs
@@ -54,25 +59,25 @@ protocol:
   # Online da ETAPA 1. PCA é mostrado somente ao experimentador nos dois blocos.
   online_modes_single_target:
     - name          : "target_feedback"
-      label         : "Online alvo · bloco 1"
-      session_type  : "IM_online_target_PCA"
+      label         : "Online alvo · com feedback"
+      session_type  : "IM_online_target_com_feedback"
 
     - name          : "target_no_feedback"
-      label         : "Online alvo · bloco 2"
+      label         : "Online alvo · sem feedback"
       session_type  : "IM_online_target_sem_feedback"
 
   # Online da ETAPA 2 — mesma sequência da etapa 1.
   online_modes_two_legs:
     - name          : "two_legs_feedback"
-      label         : "Online duas pernas · bloco 1"
-      session_type  : "IM_online_duas_pernas_PCA"
+      label         : "Online duas pernas · com feedback"
+      session_type  : "IM_online_duas_pernas_com_feedback"
 
     - name          : "two_legs_no_feedback"
-      label         : "Online duas pernas · bloco 2"
+      label         : "Online duas pernas · sem feedback"
       session_type  : "IM_online_duas_pernas_sem_feedback"
 
-  # 15 tentativas por classe = 45 trials, como os 3 ciclos antigos de 5.
-  trials_per_class : 15
+  # Perfil atual: 15 tentativas por classe = 45 trials.
+  trials_per_class : 3
   baseline_s       : 3.0
   attention_s      : 2.0
   cue_s            : 1.25
@@ -81,6 +86,20 @@ protocol:
   signal_stall_s   : 3.0
 
   min_cv_accuracy      : null
+
+# EEG externo: pós-processamento padrão LSL e cópia independente sem regularização.
+# Trechos afetados são excluídos; falhas persistentes interrompem. Originais permanecem auditados.
+acquisition_timing:
+  method: dejitter        # dejitter = clocksync + dejitter + monotonize; clocksync = apenas relógio
+  reset_dejitter_on_gap: true # reabre o inlet se uma pausa deixa os horários regularizados vencidos
+  warmup_s: 5.0          # antes dos estímulos; as amostras são preservadas
+  stable_s: 2.0          # estabilidade recente exigida antes dos estímulos, após o warmup
+  strict_raw_timestamps: false  # true também interrompe por recuos/lacunas na auditoria original
+  max_backward_s: 0.02   # limiar de alerta da fonte; bloqueia somente no modo estrito
+  max_gap_s: 0.10        # marca trecho no trabalho; alerta na fonte (ou bloqueio estrito)
+  max_age_s: 0.25        # marca trecho que chega distante do relógio local
+  max_bad_duration_s: 3.0 # interrompe se o problema persistir; zero restaura bloqueio imediato
+  queue_batches: 128     # fila limitada; estouro é falha explícita, nunca descarte silencioso
 
 # #############################################################################
 # CONFIGURAÇÕES TÉCNICAS / AVANÇADAS
@@ -115,9 +134,19 @@ rng_seed                 : 42
 decoder_outlet_name      : "Signal"
 decoder_outlet_type      : "BCI"
 
+# Controle: sempre a janela mais recente, sem fila de previsões atrasadas.
+# Este limite é a idade do fim da janela EEG na saída, não a duração da janela/rampa.
+realtime:
+  max_output_age_s: 0.50
+  blas_threads: 1          # evita disputar vários núcleos por cada matriz pequena
+
+analysis:
+  training_step_s: 0.25    # treino menos redundante; null usa step_s (0.05). Online permanece em 0.05 s
+  blas_threads: 1          # limita disputa de CPU e memória durante a análise entre blocos
+
 representation_feedback:
   pad_frac        : 0.10
-  grid_size       : 240
+  grid_size       : 120    # resolução dos contornos visuais; não altera classificação
   density_masses  : [0.50, 0.80, 0.95]
   show_labels     : true
 

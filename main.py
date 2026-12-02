@@ -12,11 +12,13 @@ from pathlib import Path
 from queue import Queue, Empty
 
 import matplotlib
+import numpy as np
+
 matplotlib.use('Agg')  # Relatórios são gerados em background, sem janelas Matplotlib.
 
 from bci_core.config_models import load_config
 from bci_core.acquisition import source_name, recording_config, set_source
-from bci_core.protocol import MarkerPublisher, build_schedule, run_schedule
+from bci_core.protocol import MarkerPublisher, Event, build_schedule, run_schedule
 from bci_core.receive_data_log import BlockRecorder
 from bci_core.realtime_signal_transmit import run_transmission as simulate_signal
 from bci_core.input_hiamp import run_transmission as acquire_hiamp
@@ -24,19 +26,25 @@ from bci_core.online_inference import run_realtime_decoder, read_model_meta, loa
 from bci_core.intention_control import run_intention_controller
 from bci_core.decoder_calibration import run_calibration
 from bci_core.check_data import run_check_data
-from bci_core.data import find_marker_signal_pairs
-from bci_core.storage import external_path, prepare_data_root
+from bci_core.data import find_marker_signal_pairs, read_signal_csv, read_markers_csv
+from bci_core.analysis import AnalysisTimer, analysis_options
+from threadpoolctl import threadpool_limits
+from bci_core.storage import external_path, prepare_data_root, session_roots, canonical_block
+from bci_core.catalog import index_recording
+from bci_core.realtime import RealtimeMonitor
+from bci_core.resting_state import (RESTING_SESSION, RESTING_LABEL, resting_options,
+                                    resting_schedule, resting_marker, run_resting)
 
 PROJECT = Path(__file__).resolve().parent
 
 
 def session_root(cfg):
-    return external_path(cfg.experiment.log_root) / cfg.experiment.subject_id / f'S{cfg.experiment.session_id}'
+    return session_roots(cfg)[0]
 
 
 def with_session(cfg, session_type):
     result = copy.deepcopy(cfg)
-    result.experiment.session_type = session_type
+    result.experiment.session_type = canonical_block(session_type)
     result._raw_config['experiment'] = asdict(result.experiment)
     return result
 
@@ -59,14 +67,14 @@ def validate_model(cfg, reference, check_rate=True):
 
 def list_models(cfg):
     rows = []
-    for path in session_root(cfg).rglob('model_meta.json'):
+    for path in (p for root in session_roots(cfg) for p in root.rglob('model_meta.json')):
         try:
             meta = json.loads(path.read_text(encoding='utf-8'))
             if meta.get('classifier_input') == 'tangent_space' and meta.get('protocol_stage') == cfg.protocol.stage and (cfg.protocol.stage != 'single_target' or meta.get('online_target') == cfg.protocol.online_target):
                 cv = meta.get('cv', {})
                 acc = cv.get('acc_mean')
                 score = f'{acc:.1%}' if acc is not None else 'não estimada'
-                label = f"{meta.get('session_type')} | CV {score} | {meta.get('created_at_utc')} | {path.parent.name}"
+                label = f"{canonical_block(meta.get('session_type'))} | CV {score} | {meta.get('created_at_utc')} | {path.parent.name}"
                 rows.append((label, str(path.parent)))
         except (ValueError, OSError):
             continue
@@ -90,19 +98,28 @@ def choose_model(cfg, operator):
                 reference = str(Path(filename).parent)
             elif action == 'data':
                 pairs = []
-                for folder in session_root(cfg).rglob('*'):
+                for folder in (p for root in session_roots(cfg) for p in root.rglob('*')):
                     if folder.is_dir() and folder.name in {'train', 'online'}:
                         pairs.extend(find_marker_signal_pairs(folder))
                 pair = operator.choose('Dados para retreinar', [(Path(s).name, (m, s)) for m, s in pairs])
                 if pair is None:
                     continue
-                result = operator.run_job('Treinando os dados escolhidos', run_calibration, cfg, *pair)
+                result = operator.run_job(
+                    'Treinando os dados escolhidos',
+                    run_calibration,
+                    cfg,
+                    *pair,
+                    report_progress=True,
+                )
                 reference = result['model_dir']
             validate_model(cfg, reference, check_rate=False)
             selected_meta = read_model_meta(reference)
             selected_accuracy = selected_meta.get('cv', {}).get('acc_mean')
             score = f' · CV {selected_accuracy:.1%}' if selected_accuracy is not None else ''
-            operator.notify(f"Modelo online: {selected_meta.get('session_type', 'selecionado')}{score}")
+            usable = selected_meta.get('usable_data', {})
+            needs_review = selected_meta.get('timing_warnings') or usable.get('excluded_samples') or usable.get('segments', 1) > 1
+            warning = ' · possui alertas ou trechos excluídos; consulte o relatório' if needs_review else ''
+            operator.notify(f"Modelo online: {selected_meta.get('session_type', 'selecionado')}{score}{warning}")
             return reference
         except Exception as exc:
             operator.notify(f'Não foi possível usar esse modelo: {exc}')
@@ -128,9 +145,11 @@ def prepare_streams(cfg, mode):
         raise
 
 
-def run_block(cfg, mode='train', model_ref=None, block_index=0, operator=None):
+def run_block(cfg, mode='train', model_ref=None, block_index=0, operator=None, acquisition_duration=None):
     """Não inicia cues até EEG, logger e (no online) decoder/controle funcionarem."""
-    events = build_schedule(cfg, block_index)
+    events = (resting_schedule(cfg) if mode == 'resting' else
+              build_schedule(cfg, block_index) if acquisition_duration is None else
+              [Event('BASELINE', acquisition_duration), Event(cfg.protocol.block_end_label, 0.)])
     # Identidade efêmera vale apenas dentro de um bloco; o publicador pode reiniciar.
     cfg.__dict__.pop('_signal_uid', None)
     cfg.__dict__.pop('_signal_source_id', None)
@@ -143,6 +162,8 @@ def run_block(cfg, mode='train', model_ref=None, block_index=0, operator=None):
     p = cfg._raw_config['protocol']
     timeout = float(p.get('startup_timeout_s', 30.))
     next_preview = 0.
+    cues_started = False
+    realtime = RealtimeMonitor() if model_ref else None
     def worker(function, *args, **kwargs):
         try:
             function(*args, **kwargs)
@@ -166,6 +187,12 @@ def run_block(cfg, mode='train', model_ref=None, block_index=0, operator=None):
             snapshot = recorder.snapshot()
             if snapshot is not None:
                 preview(snapshot)
+            timing_preview = getattr(operator, 'update_timing_preview', None)
+            if timing_preview:
+                timing_data = recorder.timing_preview()
+                if realtime is not None:
+                    timing_data['decoder'] = realtime.snapshot()
+                timing_preview(timing_data)
             next_preview = time.monotonic()+1.
         try:
             raise errors.get_nowait()
@@ -175,6 +202,10 @@ def run_block(cfg, mode='train', model_ref=None, block_index=0, operator=None):
             raise TimeoutError('Aquisição EEG parou de enviar amostras.')
         if stop.is_set():
             raise RuntimeError('Bloco interrompido por um componente da pipeline.')
+        if cues_started and acquisition_duration is None:
+            error = recorder.timing_summary()['training_error']
+            if error:
+                raise ValueError(error)
     def wait(duration):
         deadline = time.monotonic() + duration
         while True:
@@ -188,7 +219,14 @@ def run_block(cfg, mode='train', model_ref=None, block_index=0, operator=None):
         while not event.is_set():
             wait(.05)
             if time.monotonic() > deadline:
-                raise TimeoutError(f'{label} não ficou pronto em {timeout} segundos.')
+                detail = ''
+                if label == 'Decoder' and realtime is not None:
+                    stats = realtime.snapshot()
+                    cost = stats.get('compute_s')
+                    detail = f" Previsões publicadas: {stats['published_results']}; resultados vencidos: {stats['rejected_results']}."
+                    if cost is not None:
+                        detail += f' Último cálculo: {cost*1000:.1f} ms. Consulte os tempos do decoder no relatório.'
+                raise TimeoutError(f'{label} não ficou pronto em {timeout} segundos.' + detail)
     try:
         source = source_name(cfg)
         if source in {'simulator', 'hiamp'}:
@@ -198,26 +236,41 @@ def run_block(cfg, mode='train', model_ref=None, block_index=0, operator=None):
         if model_ref:
             validate_model(cfg, model_ref)
             decoder_ready = threading.Event()
-            start(run_realtime_decoder, cfg, mode, model_ref, stop, 'none', ready_event=decoder_ready)
+            start(run_realtime_decoder, cfg, mode, model_ref, stop, 'none', ready_event=decoder_ready, monitor=realtime)
             ready(decoder_ready, 'Decoder')
             if cfg._raw_config.get('control', {}).get('enabled', True):
                 control_ready = threading.Event()
-                start(run_intention_controller, cfg, mode, stop, 'none', ready_event=control_ready)
+                start(run_intention_controller, cfg, mode, stop, 'none', ready_event=control_ready, monitor=realtime)
                 ready(control_ready, 'Controle Unity')
             if operator is None:
                 dashboard = start_dashboard(cfg, model_ref)
-        # Descoberta LSL do consumidor de marcadores e assentamento da aquisição.
-        wait(1.)
-        complete = run_schedule(events, publisher, recorder, wait, getattr(operator, 'set_event', None))
+        # Assentamento do pós-processamento antes dos estímulos, sem descartar amostras.
+        wait(recorder.timing_options['warmup_s'])
+        if acquisition_duration is None:
+            deadline = time.monotonic()+timeout
+            while not recorder.timing_health()['ready']:
+                health = recorder.timing_health()
+                if operator:
+                    operator.set_event(health['reason'])
+                if time.monotonic() >= deadline:
+                    raise ValueError('Horários não estabilizaram antes dos estímulos. ' + health['reason'])
+                wait(.1)
+        recorder.begin_protocol(diagnostic=acquisition_duration is not None)
+        cues_started = True
+        complete = (run_resting(cfg, recorder, wait, operator) if mode == 'resting' else
+                    run_schedule(events, publisher, recorder, wait, getattr(operator, 'set_event', None)))
         wait(.2)
         reason = 'completed'
     except (Exception, KeyboardInterrupt) as exc:
         complete = False
         reason = f'{type(exc).__name__}: {exc}'
         print(f'[bloco] interrompido: {reason}')
-        # Unity recebe REST e BLOCK_END também na interrupção; status fica incompleto.
-        publisher.send('REST', recorder)
-        publisher.send(cfg.protocol.block_end_label, recorder)
+        # Interrupções ficam como parciais; nas fases motoras, Unity recebe REST e BLOCK_END.
+        if mode == 'resting':
+            resting_marker(cfg, recorder, 'BLOCK_END')
+        else:
+            publisher.send('REST', recorder)
+            publisher.send(cfg.protocol.block_end_label, recorder)
     finally:
         stop.set()
         for thread in threads:
@@ -241,30 +294,97 @@ def run_block(cfg, mode='train', model_ref=None, block_index=0, operator=None):
                     'requested_at': recorder.requested_at, 'started_at': recorder.started_at,
                     'ended_at': recorder.ended_at, 'finished_at': datetime.now().astimezone().isoformat(timespec='milliseconds'),
                     'mode': mode,
-                    'samples': recorder.samples, 'stream': recorder.stream_metadata, 'config': {**cfg._raw_config, 'experiment': asdict(cfg.experiment)},
+                    'samples': recorder.samples, 'stream': recorder.stream_metadata, 'timing': recorder.timing_summary(),
+                    'realtime': realtime.snapshot() if realtime is not None else {},
+                    'config': {**cfg._raw_config, 'experiment': asdict(cfg.experiment)},
                     'effective_config': {key: value for key, value in asdict(cfg).items() if key != '_raw_config'},
                     'schedule': [event.__dict__ for event in events], 'block_index': block_index}
         recorder.save_metadata(metadata)
-    return {'complete': complete, 'reason': reason, 'markers_file': str(recorder.marker_path.resolve()),
+        try:
+            index_recording(recorder.signal_path, cfg.experiment.log_root)
+        except Exception as exc:
+            print(f'[cadastro] CSV e JSON preservados; tabela pendente: {exc}')
+    return {'complete': complete, 'reason': reason, 'mode': mode, 'markers_file': str(recorder.marker_path.resolve()),
             'signal_file': str(recorder.signal_path.resolve())}
 
 
-def analyze_block(cfg, block, operator=None):
-    """Análise automática e não bloqueante para a condução; nenhum popup."""
+def analyze_block(cfg, block, operator=None, progress=None):
+    """Lê o bloco uma vez, analisa com CPU limitada e registra cada etapa."""
     cfg = recording_config(cfg, block['signal_file'])
     pair = (block['markers_file'], block['signal_file'])
-    if block['complete']:
-        try:
-            evaluation = run_calibration(cfg, *pair)['meta']
-        except Exception as exc:
-            evaluation = {'error': str(exc)}
-    else:
-        evaluation = {'error': f"Bloco incompleto; não usado no treino. {block['reason']}"}
-    threshold = cfg.protocol.min_cv_accuracy
-    accuracy = evaluation.get('cv', {}).get('acc_mean')
-    if threshold is not None and (accuracy is None or accuracy < threshold):
-        evaluation.setdefault('warnings', []).append(f'Acurácia abaixo do critério {threshold}: {accuracy}.')
-    qc = run_check_data(cfg, markers_file=pair[0], signal_file=pair[1], evaluation=evaluation)
+    signal = external_path(pair[1])
+    folder = signal.parent / '_qc' / signal.stem.rsplit('_signal_', 1)[-1]
+    cfg._analysis_timing_file = str(folder / 'analysis_timing.json')
+    timer = AnalysisTimer(cfg._analysis_timing_file, progress)
+    options = analysis_options(cfg)
+    evaluation, qc, recording = {}, {}, None
+    status = 'error'
+    try:
+        with threadpool_limits(limits=options['blas_threads']):
+            timer('Lendo EEG e marcadores · uma leitura para treino e checks')
+            samples = (
+                read_signal_csv(pair[1])
+                if signal.exists()
+                else (np.array([]), np.empty((0, 0)), [])
+            )
+            recording = (*samples, *read_markers_csv(pair[0], cfg.codes.code_map))
+            if block.get('mode') == 'resting' or getattr(cfg, '_block_mode', None) == 'resting':
+                evaluation = {
+                    'not_applicable': True,
+                    'note': 'Registro de olhos abertos e fechados para inspeção do EEG, sem treino de imagética motora.',
+                }
+                if not block['complete']:
+                    evaluation['error'] = f"Registro incompleto. {block['reason']}"
+            elif cfg._raw_config.get('protocol', {}).get('acquisition_test_s'):
+                evaluation = {
+                    'error': 'Teste de aquisição: sem tentativas de classificação; treino não executado.'
+                }
+            elif block['complete']:
+                try:
+                    evaluation = run_calibration(cfg, *pair, recording=recording, progress=timer)[
+                        'meta'
+                    ]
+                except Exception as exc:
+                    evaluation = {'error': str(exc)}
+            else:
+                evaluation = {'error': f"Bloco incompleto; não usado no treino. {block['reason']}"}
+            threshold = cfg.protocol.min_cv_accuracy
+            accuracy = evaluation.get('cv', {}).get('acc_mean')
+            if (
+                not evaluation.get('not_applicable')
+                and threshold is not None
+                and (accuracy is None or accuracy < threshold)
+            ):
+                evaluation.setdefault('warnings', []).append(
+                    f'Acurácia abaixo do critério {threshold}: {accuracy}.'
+                )
+            qc = run_check_data(
+                cfg,
+                markers_file=pair[0],
+                signal_file=pair[1],
+                evaluation=evaluation,
+                recording=recording,
+                progress=timer,
+            )
+            timer('Atualizando o catálogo dos dados')
+            try:
+                index_recording(pair[1], cfg.experiment.log_root)
+            except Exception as exc:
+                print(f'[cadastro] Relatório preservado; tabela pendente: {exc}')
+            status = 'completed_with_training_error' if evaluation.get('error') else 'completed'
+    finally:
+        qc['analysis_timing'] = timer.finish(
+            status,
+            **options,
+            fs_hz=cfg.fs_hz,
+            channels=len(recording[2]) if recording else None,
+            samples=len(recording[0]) if recording else None,
+            windows=evaluation.get('training_windows'),
+            effective_training_step_s=evaluation.get('training_step_s'),
+            online_step_s=cfg.step_s,
+            cv_splits=evaluation.get('cv', {}).get('splits'),
+            training_error=evaluation.get('error'),
+        )
     return qc, evaluation
 
 
@@ -280,6 +400,8 @@ def protocol_blocks(cfg, full=False):
         raise ValueError('start_phase deve ser auto, execution, imagery ou online.')
     blocks = []
     if phase == 'execution':
+        if resting_options(cfg)['enabled']:
+            blocks.append((RESTING_LABEL, RESTING_SESSION, 'resting'))
         blocks.append(('Execução motora', p.motor_session_type, 'train'))
     if phase in {'execution', 'imagery'}:
         blocks.append(('Imagética motora', p.imagery_session_type, 'train'))
@@ -288,6 +410,17 @@ def protocol_blocks(cfg, full=False):
 
 
 def run_experiment(cfg, operator):
+    completed = _run_experiment_blocks(cfg, operator)
+    if not operator.closing:
+        message = (
+            'Protocolo finalizado. Os dados e relatórios estão salvos.'
+            if completed
+            else 'Sessão encerrada antes do fim do protocolo. Confira os blocos salvos abaixo.'
+        )
+        operator.finish(message)
+
+
+def _run_experiment_blocks(cfg, operator):
     blocks = protocol_blocks(cfg)
     operator.set_protocol([label for label, _, _ in blocks])
     model_ref = None
@@ -303,7 +436,9 @@ def run_experiment(cfg, operator):
                 return
             block = run_block(block_cfg, mode, model_ref if mode == 'online' else None, index, operator)
             try:
-                qc, evaluation = operator.run_job('Analisando o bloco', analyze_block, block_cfg, block)
+                qc, evaluation = operator.run_job(
+                    'Analisando o bloco', analyze_block, block_cfg, block, report_progress=True
+                )
             except Exception as exc:
                 qc, evaluation = {'issues': [str(exc)]}, {'error': f'Análise indisponível. CSV preservado: {block["signal_file"]}'}
             if operator.closing:
@@ -321,11 +456,11 @@ def run_experiment(cfg, operator):
             if action != 'next':
                 return
             break
-    operator.finish('Protocolo finalizado. Os dados e relatórios estão salvos.')
+    return True
 
 
 def run_simulation_check(cfg, output=None, stages=('single_target', 'two_legs')):
-    """Percorre EM, IM e os dois online em cada etapa, com os mesmos componentes."""
+    """Percorre repouso, EM, IM e os dois online em cada etapa."""
     from tempfile import mkdtemp
     set_source(cfg, 'simulator')
     cfg.experiment.log_root = prepare_data_root(output or mkdtemp(prefix='bci-full-simulation-'))
@@ -336,6 +471,7 @@ def run_simulation_check(cfg, output=None, stages=('single_target', 'two_legs'))
     cfg._raw_config['debug_plot'] = {'enabled': False}
     cfg._raw_config['protocol'].update(trials_per_class=3, baseline_s=.2, attention_s=.1, cue_s=.1, rest_s=.1)
     cfg._raw_config['representation_feedback']['grid_size'] = 40
+    cfg._raw_config['resting_state'] = {'enabled': True, 'duration_s': .2}
     cfg.cv_splits = 2
     results = []
     for stage in stages:
@@ -347,18 +483,33 @@ def run_simulation_check(cfg, output=None, stages=('single_target', 'two_legs'))
             block_cfg = with_session(cfg, session_type)
             block = run_block(block_cfg, mode, model_ref if mode == 'online' else None)
             qc, evaluation = analyze_block(block_cfg, block)
-            if not block['complete'] or evaluation.get('cv', {}).get('status') != 'ok':
+            analyzed = evaluation.get('not_applicable') if mode == 'resting' else evaluation.get('cv', {}).get('status') == 'ok'
+            if not block['complete'] or not analyzed:
                 raise RuntimeError(f'Simulação falhou em {stage}/{label}: {block["reason"]}; {evaluation.get("error", evaluation.get("cv"))}')
             if session_type == cfg.protocol.imagery_session_type:
                 model_ref = str(Path(evaluation['pca_map_json']).parent)
             results.append({'stage': stage, 'block': label, 'session_type': session_type, 'mode': mode,
                             'markers_file': block['markers_file'], 'signal_file': block['signal_file'],
                             'report': qc['report_path'], 'model_used': model_ref if mode == 'online' else None,
-                            'cv': evaluation['cv']})
+                            'cv': evaluation.get('cv')})
     manifest = Path(cfg.experiment.log_root) / f'simulation_{datetime.now():%Y%m%d_%H%M%S_%f}.json'
     manifest.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding='utf-8')
     print(f'SIMULAÇÃO COMPLETA OK: {len(results)} blocos. Relatórios e manifesto em {cfg.experiment.log_root}')
     return results
+
+
+def run_acquisition_check(cfg, operator, duration):
+    cfg = with_session(cfg, f'DIAGNOSTICO_{duration:g}s')
+    cfg._raw_config['protocol'].update(trials_per_class=0, acquisition_test_s=duration)
+    label = f'Teste de aquisição · {duration/60:g} min'
+    operator.set_protocol([label])
+    while not operator.closing and operator.prepare_block(cfg, label):
+        block = run_block(cfg, mode='diagnostic', operator=operator, acquisition_duration=duration)
+        qc, evaluation = operator.run_job(
+            'Verificando a aquisição', analyze_block, cfg, block, report_progress=True
+        )
+        if operator.review_block(label, block, qc, evaluation) != 'repeat':
+            return
 
 
 def main():
@@ -368,7 +519,11 @@ def main():
     parser.add_argument('--simulate', action='store_true', help='Abrir o protocolo completo na interface em modo simulado.')
     parser.add_argument('--stage', choices=['single_target', 'two_legs', 'both'], help='Etapa; both é exclusivo de --smoke.')
     parser.add_argument('--output', help='Pasta dos dados fora do projeto.')
+    parser.add_argument('--check-acquisition', action='store_true', help='Teste de recepção e gravação, sem classificação.')
+    parser.add_argument('--duration', type=float, default=600., help='Duração do teste de aquisição em segundos (padrão: 600).')
     args = parser.parse_args()
+    if args.check_acquisition and (not 0 < args.duration <= 3600 or args.smoke):
+        parser.error('Use --check-acquisition com duração entre 0 e 3600 s, sem --smoke.')
     cfg = load_config(args.config)
     if args.smoke:
         stages = ('single_target', 'two_legs') if args.stage in {None, 'both'} else (args.stage,)
@@ -389,8 +544,14 @@ def main():
     from bci_core.operator import Operator
     operator = Operator()
     try:
-        if operator.configure(cfg):
-            run_experiment(cfg, operator)
+        configured = operator.configure(cfg, args.duration) if args.check_acquisition else operator.configure(cfg)
+        if configured:
+            if args.check_acquisition:
+                run_acquisition_check(cfg, operator, args.duration)
+                if not operator.closing:
+                    operator.finish('Teste de aquisição encerrado. Confira os dados salvos abaixo.')
+            else:
+                run_experiment(cfg, operator)
     except Exception as exc:
         operator.notify(f'Experimento interrompido: {exc}')
         operator.finish('Confira a mensagem acima. Os dados já gravados foram preservados.')
