@@ -195,7 +195,7 @@ eego:
   signal_name: "EE225-020034-000905_on_DESKTOP-U197OKE"
   signal_type: "EEG"
   fs_hz: 500.0
-  n_channels: 29          # quantidade total publicada, incluindo auxiliares se houver
+  n_channels: 65          # quantidade total publicada, incluindo auxiliares se houver
   receive_channels: []   # [] grava todos; exemplo [1, 2, 3] ou nomes (receive_by: name)
   receive_by: "index"
   index_base: 1
